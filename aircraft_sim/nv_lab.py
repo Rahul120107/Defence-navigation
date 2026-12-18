@@ -78,7 +78,7 @@ class NVLabEngine:
         self.time_s: float = 0.0
         self.history: list[dict[str, Any]] = []
         self.last_eval: dict[str, Any] = {}
-        self.evaluate_step(dt_s=0.1, flight_b_body_ut=None)
+        self.evaluate_step(dt_s=0.0, flight_b_body_ut=None)
 
     def reset(self) -> None:
         self._rng = np.random.default_rng(self.cfg.seed)
@@ -98,7 +98,14 @@ class NVLabEngine:
         fluorescence at mw_freq_ghz, and estimate |B| + uncertainty from the noisy spectrum.
         """
         if sync_time_s is not None:
-            self.time_s = float(sync_time_s)
+            s_t = float(sync_time_s)
+            if s_t == 0.0 and self.history and float(self.history[-1]["time_s"]) > 0.0:
+                self.time_s = 0.0
+                self.history.clear()
+            elif dt_s > 0.0 or not self.history:
+                self.time_s = s_t
+            else:
+                self.time_s = max(self.time_s, s_t)
         elif dt_s > 0:
             self.time_s += dt_s
 
@@ -245,7 +252,7 @@ class NVLabEngine:
             "duration_ms": self.cfg.duration_ms,
         }
         self.last_eval = res
-        self.history.append({
+        entry = {
             "time_s": res["time_s"],
             "mw_freq_ghz": res["mw_freq_ghz"],
             "fluor_at_mw": res["fluor_at_mw"],
@@ -253,10 +260,52 @@ class NVLabEngine:
             "b_est_ut": res["b_est_ut"],
             "meas_err_ut": res["meas_err_ut"],
             "uncertainty_nt": res["uncertainty_nt"],
-        })
+        }
+        if self.history:
+            prev_t = float(self.history[-1]["time_s"])
+            if res["time_s"] < prev_t:
+                self.history.clear()
+                self.history.append(entry)
+            elif res["time_s"] == prev_t:
+                self.history[-1] = entry
+            else:
+                self.history.append(entry)
+        else:
+            self.history.append(entry)
         if len(self.history) > 400:
             self.history = self.history[-400:]
         return res
+
+
+def _clean_nv_series(df: pd.DataFrame, col: str, scale: float = 1.0) -> tuple[list[float], list[float]]:
+    if df is None or df.empty or "time_s" not in df.columns or col not in df.columns:
+        return [], []
+    xs: list[float] = []
+    ys: list[float] = []
+    prev_t = -1e18
+    for rt, ry in zip(df["time_s"].tolist(), df[col].tolist()):
+        try:
+            tv = float(rt)
+            yv = float(ry) * scale
+        except (TypeError, ValueError):
+            continue
+        if not (np.isfinite(tv) and np.isfinite(yv)) or tv < 0.0 or tv <= prev_t:
+            continue
+        xs.append(tv)
+        ys.append(yv)
+        prev_t = tv
+    return xs, ys
+
+
+def _nv_y_range(ys: list[float]) -> list[float]:
+    if not ys:
+        return [0.0, 1.0]
+    lo, hi = min(ys), max(ys)
+    if (hi - lo) <= 1e-9:
+        pad = max(abs(lo) * 0.08, 0.02)
+        return [lo - pad, hi + pad]
+    pad = (hi - lo) * 0.1
+    return [lo - pad, hi + pad]
 
 
 def build_nv_lab_plots(lab: NVLabEngine) -> dict[str, go.Figure]:
@@ -273,9 +322,11 @@ def build_nv_lab_plots(lab: NVLabEngine) -> dict[str, go.Figure]:
 
     # 1. ODMR Spectrum (Microwave frequency GHz vs Fluorescence intensity)
     fig_spec = go.Figure()
-    fg = ev.get("freq_grid_ghz", [])
-    fig_spec.add_trace(go.Scatter(x=fg, y=ev.get("fluor_noisy", []), mode="lines", name="Simulated ODMR", line=dict(color="#f43f5e", width=1.6)))
-    fig_spec.add_trace(go.Scatter(x=fg, y=ev.get("fluor_clean", []), mode="lines", name="Lorentzian Model", line=dict(color="#38bdf8", width=1.5, dash="dot")))
+    fg = [float(v) for v in ev.get("freq_grid_ghz", [])]
+    fn = [float(v) for v in ev.get("fluor_noisy", [])]
+    fc = [float(v) for v in ev.get("fluor_clean", [])]
+    fig_spec.add_trace(go.Scatter(x=fg, y=fn, mode="lines", name="Simulated ODMR", line=dict(color="#f43f5e", width=1.6)))
+    fig_spec.add_trace(go.Scatter(x=fg, y=fc, mode="lines", name="Lorentzian Model", line=dict(color="#38bdf8", width=1.5, dash="dot")))
     mw_f = ev.get("mw_freq_ghz", 2.87)
     fig_spec.add_vline(x=mw_f, line_color="#22c55e", line_dash="dash", annotation_text=f"MW {mw_f:.4f} GHz", annotation_position="top right")
     fig_spec.update_layout(
@@ -284,8 +335,8 @@ def build_nv_lab_plots(lab: NVLabEngine) -> dict[str, go.Figure]:
             text=f"1. CW-ODMR Spectrum | f-={ev.get('f_minus_ghz', 2.87):.4f} GHz, f+={ev.get('f_plus_ghz', 2.87):.4f} GHz, Δf={ev.get('splitting_mhz', 0.0):.2f} MHz, Est={ev.get('b_est_ut', 0.0):.2f} µT",
             font=dict(size=12),
         ),
-        xaxis_title="Microwave Frequency [GHz]",
-        yaxis_title="Normalized Fluorescence",
+        xaxis=dict(title="Microwave Frequency [GHz]", range=[min(fg), max(fg)] if fg else [2.84, 2.90]),
+        yaxis=dict(title="Normalized Fluorescence", range=_nv_y_range(fn + fc)),
     )
 
     # 2. Resonance Frequency vs Magnetic Field (Zeeman curve)
@@ -293,31 +344,39 @@ def build_nv_lab_plots(lab: NVLabEngine) -> dict[str, go.Figure]:
     d_ghz = ev.get("zfs_ghz", 2.87)
     gamma_ghz_ut = (NV_GAMMA_E_HZ_PER_T * 1e-6) / 1e9  # ~2.8025e-5 GHz/uT
     fig_zeeman = go.Figure()
-    fig_zeeman.add_trace(go.Scatter(x=b_sweep_ut, y=d_ghz + gamma_ghz_ut * b_sweep_ut, mode="lines", name="f+ = D + γe·B∥", line=dict(color="#38bdf8", width=2)))
-    fig_zeeman.add_trace(go.Scatter(x=b_sweep_ut, y=d_ghz - gamma_ghz_ut * b_sweep_ut, mode="lines", name="f- = D - γe·B∥", line=dict(color="#c084fc", width=2)))
-    b_op = abs(ev.get("b_projections_ut", [0.0])[0])
-    fig_zeeman.add_trace(go.Scatter(x=[b_op, b_op], y=[ev.get("f_minus_ghz", d_ghz), ev.get("f_plus_ghz", d_ghz)], mode="markers", name="Operating Point", marker=dict(size=9, color="#facc15")))
-    fig_zeeman.update_layout(**layout_base, title=dict(text="2. Resonance Frequency vs Axial Magnetic Field", font=dict(size=12)), xaxis_title="B∥ [µT]", yaxis_title="Frequency [GHz]")
+    bx = [float(v) for v in b_sweep_ut]
+    yp = [float(v) for v in (d_ghz + gamma_ghz_ut * b_sweep_ut)]
+    ym = [float(v) for v in (d_ghz - gamma_ghz_ut * b_sweep_ut)]
+    fig_zeeman.add_trace(go.Scatter(x=bx, y=yp, mode="lines", name="f+ = D + γe·B∥", line=dict(color="#38bdf8", width=2)))
+    fig_zeeman.add_trace(go.Scatter(x=bx, y=ym, mode="lines", name="f- = D - γe·B∥", line=dict(color="#c084fc", width=2)))
+    b_op = abs(float(ev.get("b_projections_ut", [0.0])[0]))
+    fig_zeeman.add_trace(go.Scatter(x=[b_op, b_op], y=[float(ev.get("f_minus_ghz", d_ghz)), float(ev.get("f_plus_ghz", d_ghz))], mode="markers", name="Operating Point", marker=dict(size=9, color="#facc15")))
+    fig_zeeman.update_layout(**layout_base, title=dict(text="2. Resonance Frequency vs Axial Magnetic Field", font=dict(size=12)), xaxis=dict(title="B∥ [µT]", range=[0.0, 400.0]), yaxis=dict(title="Frequency [GHz]", range=_nv_y_range(yp + ym)))
 
     # 3. Fluorescence Intensity vs Time
     fig_fl = go.Figure()
-    if not df.empty:
-        fig_fl.add_trace(go.Scatter(x=df["time_s"], y=df["fluor_at_mw"], mode="lines+markers", name="APD Fluorescence", line=dict(color="#f43f5e", width=2), marker=dict(size=4)))
-    fig_fl.update_layout(**layout_base, title=dict(text="3. Photodetector Fluorescence Intensity vs Time", font=dict(size=12)), xaxis_title="Time [s]", yaxis_title="Intensity [a.u.]")
+    t_fl, y_fl = _clean_nv_series(df, "fluor_at_mw")
+    fig_fl.add_trace(go.Scatter(x=t_fl, y=y_fl, mode="lines+markers", name="APD Fluorescence", line=dict(color="#f43f5e", width=2), marker=dict(size=5)))
+    t_fl_max = max(t_fl) if t_fl else 0.0
+    fig_fl.update_layout(**layout_base, title=dict(text="3. Photodetector Fluorescence Intensity vs Time", font=dict(size=12)), xaxis=dict(title="Time [s]", range=[0.0, max(t_fl_max * 1.05, 1.0)], rangemode="nonnegative"), yaxis=dict(title="Intensity [a.u.]", range=_nv_y_range(y_fl)))
 
     # 4. Magnetic Field vs Time (Applied vs Estimated)
     fig_b = go.Figure()
-    if not df.empty:
-        fig_b.add_trace(go.Scatter(x=df["time_s"], y=df["b_ref_ut"], mode="lines", name="Applied / True B", line=dict(color="#22c55e", width=2.5)))
-        fig_b.add_trace(go.Scatter(x=df["time_s"], y=df["b_est_ut"], mode="lines+markers", name="ODMR Estimated B", line=dict(color="#38bdf8", width=1.8, dash="dot"), marker=dict(size=4)))
-    fig_b.update_layout(**layout_base, title=dict(text="4. Magnetic Field (True vs NV-ODMR Estimated) vs Time", font=dict(size=12)), xaxis_title="Time [s]", yaxis_title="|B| [µT]")
+    t_br, y_br = _clean_nv_series(df, "b_ref_ut")
+    t_be, y_be = _clean_nv_series(df, "b_est_ut")
+    fig_b.add_trace(go.Scatter(x=t_br, y=y_br, mode="lines+markers" if len(t_br) == 1 else "lines", name="Applied / True B", line=dict(color="#22c55e", width=2.5)))
+    fig_b.add_trace(go.Scatter(x=t_be, y=y_be, mode="lines+markers", name="ODMR Estimated B", line=dict(color="#38bdf8", width=1.8, dash="dot"), marker=dict(size=5)))
+    t_b_max = max(t_br + t_be) if (t_br or t_be) else 0.0
+    fig_b.update_layout(**layout_base, title=dict(text="4. Magnetic Field (True vs NV-ODMR Estimated) vs Time", font=dict(size=12)), xaxis=dict(title="Time [s]", range=[0.0, max(t_b_max * 1.05, 1.0)], rangemode="nonnegative"), yaxis=dict(title="|B| [µT]", range=_nv_y_range(y_br + y_be)))
 
     # 5. Measurement Error vs Time
     fig_err = go.Figure()
-    if not df.empty:
-        fig_err.add_trace(go.Scatter(x=df["time_s"], y=df["meas_err_ut"] * 1000.0, mode="lines+markers", name="|Est - True| [nT]", line=dict(color="#facc15", width=2), marker=dict(size=4)))
-        fig_err.add_trace(go.Scatter(x=df["time_s"], y=df["uncertainty_nt"], mode="lines", name="1σ Uncertainty [nT]", line=dict(color="#94a3b8", width=1.5, dash="dash")))
-    fig_err.update_layout(**layout_base, title=dict(text="5. NV Measurement Error & Uncertainty vs Time", font=dict(size=12)), xaxis_title="Time [s]", yaxis_title="Error / 1σ [nT]")
+    t_er, y_er = _clean_nv_series(df, "meas_err_ut", scale=1000.0)
+    t_un, y_un = _clean_nv_series(df, "uncertainty_nt")
+    fig_err.add_trace(go.Scatter(x=t_er, y=y_er, mode="lines+markers", name="|Est - True| [nT]", line=dict(color="#facc15", width=2), marker=dict(size=5)))
+    fig_err.add_trace(go.Scatter(x=t_un, y=y_un, mode="lines+markers" if len(t_un) == 1 else "lines", name="1σ Uncertainty [nT]", line=dict(color="#94a3b8", width=1.5, dash="dash")))
+    t_e_max = max(t_er + t_un) if (t_er or t_un) else 0.0
+    fig_err.update_layout(**layout_base, title=dict(text="5. NV Measurement Error & Uncertainty vs Time", font=dict(size=12)), xaxis=dict(title="Time [s]", range=[0.0, max(t_e_max * 1.05, 1.0)], rangemode="nonnegative"), yaxis=dict(title="Error / 1σ [nT]", range=_nv_y_range(y_er + y_un)))
 
     return {
         "spectrum": fig_spec,
@@ -352,6 +411,9 @@ def build_nv_lab_3d_html(
 
     # Check if MW frequency is near resonance dip for visual resonance pulsing!
     near_res = min(abs(mw_ghz - f_minus), abs(mw_ghz - f_plus)) < (lw_mhz * 0.0012)
+    from aircraft_sim.bridge import get_bridge_client_urls
+
+    three_js_src, _ = get_bridge_client_urls(bridge_port)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -406,7 +468,7 @@ def build_nv_lab_3d_html(
   </div>
 </div>
 
-<script src="http://127.0.0.1:{bridge_port}/three.min.js"></script>
+<script src="{three_js_src}"></script>
 <script>
 (() => {{
   const canvas = document.getElementById('lab-canvas');
@@ -665,6 +727,9 @@ def build_nv_lab_live_panel_html(bridge_port: int) -> str:
     Interactive Apparatus Controls component designed to sit beside the Flight Simulator.
     Parameterized ONLY by bridge_port so Streamlit never reloads the iframe.
     """
+    from aircraft_sim.bridge import get_bridge_client_urls
+
+    three_js_src, bridge_endpoints_js = get_bridge_client_urls(bridge_port)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -830,7 +895,7 @@ def build_nv_lab_live_panel_html(bridge_port: int) -> str:
   </div>
 </div>
 
-<script src="http://127.0.0.1:{bridge_port}/three.min.js"></script>
+<script src="{three_js_src}"></script>
 <script>
 (() => {{
   const nvBanner = document.getElementById('nv-banner');
@@ -844,8 +909,7 @@ def build_nv_lab_live_panel_html(bridge_port: int) -> str:
     showNvBanner('Failed to load Three.js 3D optical bench engine. Check local simulation bridge.');
     return;
   }}
-  const BRIDGE_HTTP = `http://${{window.location.hostname || '127.0.0.1'}}:{bridge_port}`;
-  const BRIDGE_WS = `ws://${{window.location.hostname || '127.0.0.1'}}:{bridge_port}/ws`;
+{bridge_endpoints_js}
 
   let labState = {{
     time_s: 0, coupled_to_flight: true, b_applied_vec_ut: [35, 15, 12],

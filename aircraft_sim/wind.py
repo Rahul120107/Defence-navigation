@@ -76,35 +76,61 @@ def decompose_wind_relative_to_heading(
 
 
 class WindModel:
-    """Stateful Gauss-Markov turbulence + discrete gust + steady wind generator."""
+    """
+    2nd-order smooth Gauss-Markov (filtered OU) turbulence + discrete gust + steady wind generator.
+    Avoids frame-to-frame white-noise spikes by low-pass filtering the stochastic OU velocity.
+    """
 
     def __init__(self, seed: int = 42) -> None:
         self._rng = np.random.default_rng(seed)
+        self._turb_raw = np.zeros(3, dtype=float)
         self._turb_ned = np.zeros(3, dtype=float)
+        self._steady_curr: np.ndarray | None = None
 
     def reset(self, seed: int) -> None:
         self._rng = np.random.default_rng(seed)
+        self._turb_raw = np.zeros(3, dtype=float)
         self._turb_ned = np.zeros(3, dtype=float)
+        self._steady_curr = None
 
     def step(self, dt_s: float, time_s: float, env: EnvironmentConfig) -> np.ndarray:
-        """Advance stochastic turbulence state by dt_s using exact OU discretization."""
+        """Advance smooth temporally correlated turbulence & steady-wind slew by dt_s."""
+        dt = float(max(dt_s, 1e-4))
+        steady_target = steady_wind_vector_ned(env.wind_speed_mps, env.wind_direction_deg)
+        if self._steady_curr is None:
+            self._steady_curr = steady_target.copy()
+        else:
+            slew_alpha = float(1.0 - np.exp(-dt / 0.6))
+            self._steady_curr = self._steady_curr + (steady_target - self._steady_curr) * slew_alpha
+
         sigma = float(max(env.turbulence_intensity_mps, 0.0))
-        tau = float(max(env.turbulence_tau_s, 0.2))
+        tau = float(max(env.turbulence_tau_s, 0.3))
 
         if sigma == 0.0:
-            self._turb_ned[:] = 0.0
+            fade = float(np.exp(-dt / 0.35))
+            self._turb_raw *= fade
+            self._turb_ned *= fade
         else:
-            alpha = float(np.exp(-dt_s / tau))
-            # Vertical turbulence typically ~0.5x horizontal intensity
-            sigma_vec = np.array([sigma, sigma, 0.5 * sigma], dtype=float)
+            alpha = float(np.exp(-dt / tau))
+            # Vertical turbulence typically ~0.4x horizontal intensity
+            sigma_vec = np.array([sigma, sigma, 0.4 * sigma], dtype=float)
             innovation_std = sigma_vec * np.sqrt(max(1.0 - alpha * alpha, 0.0))
-            self._turb_ned = alpha * self._turb_ned + self._rng.normal(0.0, 1.0, size=3) * innovation_std
+            self._turb_raw = alpha * self._turb_raw + self._rng.normal(0.0, 1.0, size=3) * innovation_std
+            # 2nd-order low-pass airframe gust filter (tau_lag = 0.45 s) eliminates instantaneous jerk spikes
+            lag_alpha = float(1.0 - np.exp(-dt / 0.45))
+            self._turb_ned = self._turb_ned + (self._turb_raw - self._turb_ned) * lag_alpha
+            max_turb = 3.0 * sigma
+            self._turb_ned = np.clip(self._turb_ned, -max_turb, max_turb)
 
         return self.current_wind_ned(time_s, env)
 
     def current_wind_ned(self, time_s: float, env: EnvironmentConfig) -> np.ndarray:
         """Evaluate total wind vector [m/s] at current time without advancing stochastic state."""
-        steady = steady_wind_vector_ned(env.wind_speed_mps, env.wind_direction_deg)
+        steady = (
+            self._steady_curr.copy()
+            if self._steady_curr is not None
+            else steady_wind_vector_ned(env.wind_speed_mps, env.wind_direction_deg)
+        )
         gust = np.zeros(3, dtype=float)
         if env.gust_enabled and env.gust_duration_s > 0.0:
             t0 = env.gust_start_s
@@ -119,7 +145,11 @@ class WindModel:
 
     def evaluate(self, time_s: float, env: EnvironmentConfig, heading_rad: float) -> WindComponents:
         """Return full wind vector and heading-relative breakdown."""
-        steady = steady_wind_vector_ned(env.wind_speed_mps, env.wind_direction_deg)
+        steady = (
+            self._steady_curr.copy()
+            if self._steady_curr is not None
+            else steady_wind_vector_ned(env.wind_speed_mps, env.wind_direction_deg)
+        )
         total = self.current_wind_ned(time_s, env)
         turb_plus_gust = total - steady
         head, tail, cross = decompose_wind_relative_to_heading(total, heading_rad)

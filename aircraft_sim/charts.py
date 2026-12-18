@@ -11,6 +11,8 @@ Includes:
 
 from __future__ import annotations
 
+import logging
+import math
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -19,14 +21,65 @@ from config import DEG_TO_RAD, RAD_TO_DEG, euler_to_dcm_nb
 from aircraft_sim.sensors import simulate_odmr_spectrum_curve
 from aircraft_sim.south_india_geo import SOUTH_INDIA_CITIES, load_south_india_geojson
 
+_logger = logging.getLogger(__name__)
+
+_WAITING_MSG = "Waiting for simulation data. Start the aircraft simulation to generate readings."
 
 _CHART_LAYOUT = dict(
     template="plotly_dark",
-    margin=dict(l=42, r=14, t=34, b=32),
-    height=230,
+    margin=dict(l=46, r=14, t=36, b=36),
+    height=235,
     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0, font=dict(size=10)),
     font=dict(size=11),
 )
+
+
+def _extract_clean_xy(df: pd.DataFrame, y_col: str) -> tuple[list[float], list[float]]:
+    """
+    Extract monotonically increasing finite (time_s, y) pairs as Python float lists.
+    Skips and logs invalid/non-finite samples without fabricating values.
+    """
+    if df is None or df.empty or "time_s" not in df.columns or y_col not in df.columns:
+        return [], []
+
+    xs: list[float] = []
+    ys: list[float] = []
+    skipped_invalid = 0
+    prev_t = -math.inf
+
+    for raw_t, raw_y in zip(df["time_s"].tolist(), df[y_col].tolist()):
+        try:
+            t_val = float(raw_t)
+            y_val = float(raw_y)
+        except (TypeError, ValueError):
+            skipped_invalid += 1
+            continue
+        if not (math.isfinite(t_val) and math.isfinite(y_val)) or t_val < 0.0:
+            skipped_invalid += 1
+            continue
+        if t_val <= prev_t:
+            continue
+        xs.append(t_val)
+        ys.append(y_val)
+        prev_t = t_val
+
+    if skipped_invalid > 0:
+        _logger.warning("Skipped %d invalid sample(s) while plotting column '%s'", skipped_invalid, y_col)
+    return xs, ys
+
+
+def _compute_y_range(y_values: list[float]) -> list[float]:
+    """Compute a valid per-chart Y-axis range handling constant and signed values."""
+    if not y_values:
+        return [0.0, 1.0]
+    y_min = min(y_values)
+    y_max = max(y_values)
+    span = y_max - y_min
+    if span <= 1e-9:
+        pad = max(abs(y_min) * 0.08, 0.5)
+        return [y_min - pad, y_max + pad]
+    pad = span * 0.08
+    return [y_min - pad, y_max + pad]
 
 
 def _line_chart(
@@ -35,17 +88,51 @@ def _line_chart(
     y_title: str,
     series: list[tuple[str, str, str]],
 ) -> go.Figure:
-    """Create a lightweight multi-trace Plotly time-series chart."""
+    """Create a multi-trace Plotly time-series chart with safe non-negative time axes."""
     fig = go.Figure()
-    t = df["time_s"] if not df.empty else []
+    all_t: list[float] = []
+    all_y: list[float] = []
+
     for col, label, color in series:
-        y = df[col] if (not df.empty and col in df.columns) else []
-        fig.add_trace(go.Scatter(x=t, y=y, mode="lines", name=label, line=dict(color=color, width=2)))
+        xs, ys = _extract_clean_xy(df, col)
+        all_t.extend(xs)
+        all_y.extend(ys)
+        mode = "lines+markers" if len(xs) == 1 else "lines"
+        marker = dict(size=7, color=color) if len(xs) == 1 else None
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode=mode,
+                name=label,
+                line=dict(color=color, width=2),
+                marker=marker,
+            )
+        )
+
+    if not all_t:
+        x_range = [0.0, 1.0]
+        y_range = [0.0, 1.0]
+        fig.add_annotation(
+            text=_WAITING_MSG,
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font=dict(size=11, color="#94a3b8"),
+        )
+    else:
+        t_max = max(all_t)
+        x_max = max(t_max, 1.0) if t_max <= 1.0 else t_max * 1.02
+        x_range = [0.0, x_max]
+        y_range = _compute_y_range(all_y)
+
     fig.update_layout(
         **_CHART_LAYOUT,
         title=dict(text=title, font=dict(size=13)),
-        xaxis_title="Time [s]",
-        yaxis_title=y_title,
+        xaxis=dict(title="Time [s]", range=x_range, rangemode="nonnegative", showgrid=True),
+        yaxis=dict(title=y_title, range=y_range, showgrid=True),
     )
     return fig
 
@@ -220,38 +307,39 @@ def plot_trajectories_comparison(df: pd.DataFrame) -> tuple[go.Figure, go.Figure
     fig_2d = go.Figure()
 
     if not df.empty:
+        mode_traj = "lines+markers" if len(df) == 1 else "lines"
         # Ground Truth
         fig_3d.add_trace(go.Scatter3d(
-            x=df["pos_east_m"], y=df["pos_north_m"], z=df["altitude_m"],
-            mode="lines", name="Ground Truth", line=dict(color="#22c55e", width=5),
+            x=df["pos_east_m"].tolist(), y=df["pos_north_m"].tolist(), z=df["altitude_m"].tolist(),
+            mode=mode_traj, name="Ground Truth", line=dict(color="#22c55e", width=5),
         ))
         fig_3d.add_trace(go.Scatter3d(
-            x=[df["pos_east_m"].iloc[-1]], y=[df["pos_north_m"].iloc[-1]], z=[df["altitude_m"].iloc[-1]],
+            x=[float(df["pos_east_m"].iloc[-1])], y=[float(df["pos_north_m"].iloc[-1])], z=[float(df["altitude_m"].iloc[-1])],
             mode="markers", name="True Pos", marker=dict(size=6, color="#22c55e"), showlegend=False,
         ))
         # INS
         fig_3d.add_trace(go.Scatter3d(
-            x=df["ins_east_m"], y=df["ins_north_m"], z=df["ins_altitude_m"],
-            mode="lines", name="IMU / INS", line=dict(color="#ef4444", width=3, dash="dash"),
+            x=df["ins_east_m"].tolist(), y=df["ins_north_m"].tolist(), z=df["ins_altitude_m"].tolist(),
+            mode=mode_traj, name="IMU / INS", line=dict(color="#ef4444", width=3, dash="dash"),
         ))
         # EKF
         fig_3d.add_trace(go.Scatter3d(
-            x=df["ekf_east_m"], y=df["ekf_north_m"], z=df["ekf_altitude_m"],
-            mode="lines", name="EKF Fused", line=dict(color="#38bdf8", width=4),
+            x=df["ekf_east_m"].tolist(), y=df["ekf_north_m"].tolist(), z=df["ekf_altitude_m"].tolist(),
+            mode=mode_traj, name="EKF Fused", line=dict(color="#38bdf8", width=4),
         ))
 
         # 2D Top-down (X = East, Y = North)
         fig_2d.add_trace(go.Scatter(
-            x=df["pos_east_m"], y=df["pos_north_m"],
-            mode="lines", name="Ground Truth", line=dict(color="#22c55e", width=3),
+            x=df["pos_east_m"].tolist(), y=df["pos_north_m"].tolist(),
+            mode=mode_traj, name="Ground Truth", line=dict(color="#22c55e", width=3),
         ))
         fig_2d.add_trace(go.Scatter(
-            x=df["ins_east_m"], y=df["ins_north_m"],
-            mode="lines", name="IMU / INS", line=dict(color="#ef4444", width=2, dash="dash"),
+            x=df["ins_east_m"].tolist(), y=df["ins_north_m"].tolist(),
+            mode=mode_traj, name="IMU / INS", line=dict(color="#ef4444", width=2, dash="dash"),
         ))
         fig_2d.add_trace(go.Scatter(
-            x=df["ekf_east_m"], y=df["ekf_north_m"],
-            mode="lines", name="EKF Fused", line=dict(color="#38bdf8", width=2.5),
+            x=df["ekf_east_m"].tolist(), y=df["ekf_north_m"].tolist(),
+            mode=mode_traj, name="EKF Fused", line=dict(color="#38bdf8", width=2.5),
         ))
 
     fig_3d.update_layout(
@@ -387,16 +475,18 @@ def plot_south_india_geo_map(
 def plot_odmr_live_spectrum(odmr_freqs_ghz: np.ndarray) -> go.Figure:
     """Plot instantaneous NV-center 4-axis CW-ODMR resonance spectrum."""
     freqs_ghz, fluor = simulate_odmr_spectrum_curve(odmr_freqs_ghz)
+    freqs_list = [float(v) for v in freqs_ghz]
+    fluor_list = [float(v) for v in fluor]
     fig = go.Figure()
     fig.add_trace(go.Scatter(
-        x=freqs_ghz, y=fluor, mode="lines", name="ODMR Fluorescence",
+        x=freqs_list, y=fluor_list, mode="lines", name="ODMR Fluorescence",
         line=dict(color="#c084fc", width=2),
     ))
     fig.update_layout(
         **_CHART_LAYOUT,
         title=dict(text="Live NV-Center ODMR Resonance Spectrum", font=dict(size=13)),
-        xaxis_title="Microwave Frequency [GHz]",
-        yaxis_title="Normalized Fluorescence",
+        xaxis=dict(title="Microwave Frequency [GHz]", range=[min(freqs_list), max(freqs_list)] if freqs_list else [2.84, 2.90]),
+        yaxis=dict(title="Normalized Fluorescence", range=_compute_y_range(fluor_list)),
     )
     return fig
 

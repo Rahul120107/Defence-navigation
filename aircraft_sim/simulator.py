@@ -9,15 +9,25 @@ and exports CSV logs.
 from __future__ import annotations
 
 from dataclasses import asdict
+import logging
+import math
 import threading
 from typing import Any
 import numpy as np
 import pandas as pd
 
+_logger = logging.getLogger(__name__)
+
 from config import RAD_TO_DEG, TESLA_TO_UT
 from aircraft_sim.aerodynamics import AeroForces, compute_forces_and_acceleration
 from aircraft_sim.atmosphere import AtmosphereState, compute_atmosphere
-from aircraft_sim.dynamics import build_initial_state, rk4_step, step_control_surfaces
+from aircraft_sim.dynamics import (
+    _compute_body_torques,
+    build_initial_state,
+    euler_to_quat_nb,
+    rk4_step,
+    step_control_surfaces,
+)
 from aircraft_sim.ekf import NavigationEKF
 from aircraft_sim.ins import StrapdownINS
 from aircraft_sim.magnetic_env import GeomagneticEnvironment
@@ -72,6 +82,7 @@ class AircraftPhysicsSimulator:
         self.last_readings: SensorReadings | None = None
         self.last_ins_est: NavEstimate | None = None
         self.last_ekf_est: NavEstimate | None = None
+        self.last_angular_accel_rad_s2: np.ndarray = np.zeros(3, dtype=float)
         self.last_error: str | None = None
 
         self._lock = threading.RLock()
@@ -171,33 +182,53 @@ class AircraftPhysicsSimulator:
         self.last_readings = readings
         self.last_ins_est = ins_est
         self.last_ekf_est = ekf_est
+        self.last_angular_accel_rad_s2 = np.zeros(3, dtype=float)
         self._append_record()
 
     def step(self, n_steps: int = 1) -> None:
-        """Advance the entire simulation pipeline by n_steps of dt_s."""
+        """Advance the simulation pipeline by n_steps of dt_s using fixed 1/120 s RK4 physics substeps."""
         with self._lock:
             dt = float(np.clip(float(self.config.dt_s), 0.005, 0.25))
+            phys_dt_target = float(np.clip(float(getattr(self.config, "physics_dt_s", 1.0 / 120.0)), 1e-3, 0.05))
+            n_sub = max(1, int(round(dt / phys_dt_target)))
+            dt_sub = dt / float(n_sub)
+
             for _ in range(max(int(n_steps), 1)):
                 prev_time = self.time_s
                 prev_state = self.state.copy()
                 try:
-                    self.time_s += dt
+                    t_sub = prev_time
+                    state_sub = prev_state
+                    aero = self.last_aero
+                    for _sub_i in range(n_sub):
+                        t_sub += dt_sub
+                        # 1. Advance smooth filtered wind & rate/lag-limited control surfaces at 120 Hz
+                        wind_vec = self.wind_model.step(dt_sub, t_sub, self.config.environment)
+                        step_control_surfaces(self.config.controls, dt_sub)
+
+                        # 2. Fixed-timestep quaternion RK4 6-DOF flight dynamics integration
+                        state_sub, aero = rk4_step(
+                            state=state_sub,
+                            dt_s=dt_sub,
+                            wind_ned_mps=wind_vec,
+                            aircraft=self.config.aircraft,
+                            env=self.config.environment,
+                            controls=self.config.controls,
+                            evaluate_final_aero=(_sub_i == n_sub - 1),
+                        )
+                    self.time_s = prev_time + dt
                     self.step_count += 1
+                    self.state = state_sub
 
-                    # 1. Advance stochastic wind & turbulence + actuator rate limiting
-                    wind_vec = self.wind_model.step(dt, self.time_s, self.config.environment)
-                    step_control_surfaces(self.config.controls, dt)
-
-                    # 2. RK4 6-DOF flight dynamics integration
-                    next_state, aero = rk4_step(
-                        state=self.state,
-                        dt_s=dt,
-                        wind_ned_mps=wind_vec,
-                        aircraft=self.config.aircraft,
-                        env=self.config.environment,
-                        controls=self.config.controls,
+                    inertia_diag = np.maximum(
+                        np.array([self.config.aircraft.ixx_kg_m2, self.config.aircraft.iyy_kg_m2, self.config.aircraft.izz_kg_m2], dtype=float),
+                        0.05,
                     )
-                    self.state = next_state
+                    tau_b = _compute_body_torques(
+                        self.state.euler_rad, self.state.rates_body_rad_s, aero, self.config.aircraft, self.config.controls
+                    )
+                    coriolis = np.cross(self.state.rates_body_rad_s, inertia_diag * self.state.rates_body_rad_s)
+                    self.last_angular_accel_rad_s2 = (tau_b - coriolis) / inertia_diag
                 except Exception as exc:
                     self.time_s = prev_time
                     self.state = prev_state
@@ -401,6 +432,24 @@ class AircraftPhysicsSimulator:
             "gnss_enabled": bool(self.config.navigation.gnss_enabled),
             "mag_map_used": bool(ekf_est.mag_map_used),
         }
+
+        # Guard against non-finite telemetry samples or duplicate/non-monotonic timestamps
+        core_numeric = (
+            rec["time_s"], rec["airspeed_mps"], rec["ground_speed_mps"], rec["altitude_m"],
+            rec["wind_speed_mps"], rec["lift_n"], rec["drag_n"], rec["thrust_n"],
+            rec["accel_x_mps2"], rec["accel_y_mps2"], rec["accel_z_mps2"],
+            rec["heading_deg"], rec["pitch_deg"], rec["roll_deg"], rec["mag_mag_ut"],
+        )
+        if not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in core_numeric):
+            _logger.warning("Skipping invalid non-finite telemetry sample at t=%.6f", self.time_s)
+            return
+
+        if self.history:
+            prev_t = float(self.history[-1]["time_s"])
+            if rec["time_s"] <= prev_t:
+                # Prevent duplicate samples for the same simulation timestep
+                return
+
         self.history.append(rec)
 
         # Update O(1) incremental RMSE counters
@@ -414,8 +463,9 @@ class AircraftPhysicsSimulator:
         self._ins_last_err = ins_e
         self._ekf_last_err = ekf_e
 
-        # Bound memory on multi-hour simulations by decimating older half while keeping recent full resolution
-        if len(self.history) > 50000:
+        # Bound memory on multi-hour simulations using configurable history limit
+        max_hist = max(int(getattr(self.config, "max_history_records", 50000)), 100)
+        if len(self.history) > max_hist:
             half = len(self.history) // 2
             self.history = self.history[:half:2] + self.history[half:]
 
@@ -425,6 +475,21 @@ class AircraftPhysicsSimulator:
             if not self.history:
                 return pd.DataFrame()
             rows = self.history[-max_rows:] if max_rows is not None else list(self.history)
+            return pd.DataFrame(rows)
+
+    def history_timeseries_dataframe(self, max_points: int = 600) -> pd.DataFrame:
+        """Return evenly downsampled full-flight telemetry DataFrame preserving t=0 and latest point."""
+        with self._lock:
+            n = len(self.history)
+            if n == 0:
+                return pd.DataFrame()
+            limit = max(int(max_points), 10)
+            if n <= limit:
+                return pd.DataFrame(self.history)
+            stride = max(1, n // limit)
+            rows = self.history[::stride]
+            if rows[-1] is not self.history[-1]:
+                rows.append(self.history[-1])
             return pd.DataFrame(rows)
 
     def export_csv_bytes(self) -> bytes:
@@ -495,6 +560,23 @@ class AircraftPhysicsSimulator:
             rec["trail_geo_ekf"] = trail_geo_ekf
             rec["trail_geo_ins"] = trail_geo_ins
             rec["dt_s"] = float(self.config.dt_s)
+            phys_dt = float(getattr(self.config, "physics_dt_s", 1.0 / 120.0))
+            n_sub = max(1, int(round(rec["dt_s"] / max(phys_dt, 1e-4))))
+            rec["physics_dt_s"] = rec["dt_s"] / float(n_sub)
+            q_nb = euler_to_quat_nb(
+                float(self.state.euler_rad[0]),
+                float(self.state.euler_rad[1]),
+                float(self.state.euler_rad[2]),
+            )
+            rec["quat_nb"] = [float(q_nb[0]), float(q_nb[1]), float(q_nb[2]), float(q_nb[3])]
+            rec["p_deg_s"] = float(self.state.rates_body_rad_s[0]) * RAD_TO_DEG
+            rec["q_deg_s"] = float(self.state.rates_body_rad_s[1]) * RAD_TO_DEG
+            rec["r_deg_s"] = float(self.state.rates_body_rad_s[2]) * RAD_TO_DEG
+            rec["ang_accel_p_deg_s2"] = float(self.last_angular_accel_rad_s2[0]) * RAD_TO_DEG
+            rec["ang_accel_q_deg_s2"] = float(self.last_angular_accel_rad_s2[1]) * RAD_TO_DEG
+            rec["ang_accel_r_deg_s2"] = float(self.last_angular_accel_rad_s2[2]) * RAD_TO_DEG
+            rec["alpha_deg"] = float(self.last_aero.alpha_rad) * RAD_TO_DEG if self.last_aero else 0.0
+            rec["beta_deg"] = float(self.last_aero.beta_rad) * RAD_TO_DEG if self.last_aero else 0.0
             rec["gnss_enabled"] = bool(self.config.navigation.gnss_enabled)
             rec["mag_map_available"] = bool(self.config.navigation.magnetic_map_available)
             rec["throttle"] = float(self.config.controls.throttle)

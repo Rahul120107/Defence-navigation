@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import socket
 import threading
@@ -36,17 +37,63 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _THREE_JS_PATH = _STATIC_DIR / "three.min.js"
 
 
+def _can_bind_port(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
 def _find_free_port(start: int = 8765, end: int = 8799) -> int:
+    env_port = os.environ.get("BRIDGE_PORT", "").strip()
+    if env_port.isdigit():
+        candidate = int(env_port)
+        if candidate > 0 and _can_bind_port(candidate):
+            return candidate
     for port in range(start, end + 1):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(("127.0.0.1", port))
-                return port
-            except OSError:
-                continue
+        if _can_bind_port(port):
+            return port
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def get_bridge_client_urls(bridge_port: int) -> tuple[str, str]:
+    """Return (three_js_src, js_endpoints_snippet) for embedded 3D/WS HTML panels.
+
+    When BRIDGE_PUBLIC_PATH is set (e.g. '/bridge' behind a single-port cloud
+    reverse proxy like Render), the browser loads assets and WebSockets over the
+    same HTTPS/WSS origin instead of hitting a separate localhost port.
+    """
+    public_path = os.environ.get("BRIDGE_PUBLIC_PATH", "").strip().rstrip("/")
+    if public_path:
+        three_js_src = f"{public_path}/three.min.js"
+        js_snippet = (
+            "  const _bridgeOrigin = (() => {\n"
+            "    try {\n"
+            "      const pLoc = window.parent && window.parent.location;\n"
+            "      if (pLoc && pLoc.origin && pLoc.origin !== 'null') return pLoc.origin;\n"
+            "    } catch (e) {}\n"
+            "    if (window.location.origin && window.location.origin !== 'null') return window.location.origin;\n"
+            "    if (document.referrer) {\n"
+            "      try { return new URL(document.referrer).origin; } catch (e) {}\n"
+            "    }\n"
+            "    return 'http://127.0.0.1';\n"
+            "  })();\n"
+            "  const _wsOrigin = _bridgeOrigin.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');\n"
+            f"  const BRIDGE_HTTP = `${{_bridgeOrigin}}{public_path}`;\n"
+            f"  const BRIDGE_WS = `${{_wsOrigin}}{public_path}/ws`;"
+        )
+        return three_js_src, js_snippet
+
+    three_js_src = f"http://127.0.0.1:{bridge_port}/three.min.js"
+    js_snippet = (
+        f"  const BRIDGE_HTTP = `http://${{window.location.hostname || '127.0.0.1'}}:{bridge_port}`;\n"
+        f"  const BRIDGE_WS = `ws://${{window.location.hostname || '127.0.0.1'}}:{bridge_port}/ws`;"
+    )
+    return three_js_src, js_snippet
 
 
 class SimulationBridge:
@@ -244,6 +291,9 @@ class SimulationBridge:
 
         bridge = self
 
+        async def get_health(_request):
+            return JSONResponse({"status": "ok"})
+
         async def get_three_js(_request):
             if _THREE_JS_PATH.is_file():
                 return FileResponse(str(_THREE_JS_PATH), media_type="application/javascript")
@@ -304,13 +354,13 @@ class SimulationBridge:
                 bridge._clients.discard(websocket)
 
         async def physics_ticker():
-            tick_interval = 0.05  # 20 Hz HUD/physics broadcast cadence
+            tick_interval = 0.025  # 40 Hz smooth broadcast cadence driven by 120 Hz fixed-substep accumulator
             accum_s = 0.0
             last_wall = time.perf_counter()
             while True:
                 await asyncio.sleep(tick_interval)
                 now = time.perf_counter()
-                wall_dt = min(now - last_wall, 0.25)
+                wall_dt = min(max(now - last_wall, 0.0), 0.10)  # Clamp tab-inactivity gaps safely
                 last_wall = now
 
                 stepped = False
@@ -345,6 +395,7 @@ class SimulationBridge:
 
         app = Starlette(
             routes=[
+                Route("/health", get_health, methods=["GET"]),
                 Route("/three.min.js", get_three_js, methods=["GET"]),
                 Route("/state", get_state, methods=["GET"]),
                 Route("/control", post_control, methods=["POST"]),

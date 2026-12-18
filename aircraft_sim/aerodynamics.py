@@ -111,19 +111,38 @@ def compute_forces_and_acceleration(
     v_air_body = r_bn @ v_air_ned
     u_a, v_a, w_a = float(v_air_body[0]), float(v_air_body[1]), float(v_air_body[2])
 
-    if airspeed > 1e-3:
-        alpha = float(np.arctan2(w_a, max(abs(u_a), 1e-3) if u_a >= 0 else u_a))
-        alpha = float(np.clip(alpha, -0.5, 0.5))
-        beta = float(np.arcsin(np.clip(v_a / airspeed, -0.99, 0.99)))
+    if airspeed > 0.2:
+        # Smooth low-airspeed atan2 regularization prevents AoA spikes near zero airspeed
+        u_eff = max(u_a, 0.75) if u_a >= 0.0 else min(u_a, -0.75)
+        alpha = float(np.arctan2(w_a, u_eff if abs(u_a) < 0.75 else u_a))
+        beta = float(np.arcsin(np.clip(v_a / max(airspeed, 0.75), -0.99, 0.99)))
     else:
         alpha = 0.0
         beta = 0.0
 
     q_dyn = compute_dynamic_pressure(rho_kg_m3, airspeed)
 
-    # Effective aerodynamic coefficients: at alpha=0, cl_eff == cl0 and cd_eff == cd0
-    cl_eff = aircraft.cl0 + aircraft.cl_alpha * alpha
-    cd_eff = max(0.001, aircraft.cd0 + aircraft.induced_drag_k * (cl_eff - aircraft.cl0) ** 2)
+    # C^1 continuous stall-blended aerodynamic coefficients (exact linear polar for |alpha| <= 0.28 rad)
+    alpha_stall = 0.28
+    alpha_post = 0.48
+    abs_a = abs(alpha)
+    if abs_a <= alpha_stall:
+        stall_blend = 0.0
+    elif abs_a >= alpha_post:
+        stall_blend = 1.0
+    else:
+        u_s = (abs_a - alpha_stall) / (alpha_post - alpha_stall)
+        stall_blend = 3.0 * u_s * u_s - 2.0 * u_s * u_s * u_s
+
+    cl_linear = aircraft.cl0 + aircraft.cl_alpha * alpha
+    cl_post_stall = 1.15 * float(np.sin(2.0 * alpha))
+    cl_eff = (1.0 - stall_blend) * cl_linear + stall_blend * cl_post_stall
+    cd_eff = max(
+        0.001,
+        aircraft.cd0
+        + aircraft.induced_drag_k * (cl_linear - aircraft.cl0) ** 2
+        + 1.10 * stall_blend * (float(np.sin(alpha)) ** 2),
+    )
 
     lift_n = compute_lift(q_dyn, aircraft.wing_area_m2, cl_eff)
     drag_n = compute_drag(q_dyn, aircraft.wing_area_m2, cd_eff)

@@ -58,7 +58,7 @@ def _init_sim_session_state() -> None:
     bridge = get_simulation_bridge()
     if "ac_sim" not in st.session_state:
         st.session_state.ac_sim = bridge.sim
-    else:
+    elif bridge.sim is not st.session_state.ac_sim:
         bridge.attach_simulator(st.session_state.ac_sim)
 
     if "ac_preset" not in st.session_state:
@@ -66,7 +66,7 @@ def _init_sim_session_state() -> None:
     if "ac_view_mode" not in st.session_state:
         st.session_state.ac_view_mode = "SPLIT VIEW (FLIGHT + NV LAB)"
     if "ac_research_live" not in st.session_state:
-        st.session_state.ac_research_live = False
+        st.session_state.ac_research_live = True
     st.session_state.ac_nv_lab = bridge.nv_lab
     if "ac_nv_lab_live" not in st.session_state:
         st.session_state.ac_nv_lab_live = False
@@ -86,8 +86,8 @@ def _apply_preset(preset_name: str) -> None:
                 mass_kg=1200.0,
                 wing_area_m2=16.2,
                 max_thrust_n=3500.0,
-                cd0=0.032,
-                cl0=0.58,
+                cd0=0.024,
+                cl0=0.26,
                 ixx_kg_m2=1200.0,
                 iyy_kg_m2=1800.0,
                 izz_kg_m2=2800.0,
@@ -105,7 +105,7 @@ def _apply_preset(preset_name: str) -> None:
                 destination_lat_deg=dest.lat_deg,
                 destination_lon_deg=dest.lon_deg,
             ),
-            controls=ControlInputs(throttle=0.28),
+            controls=ControlInputs(throttle=0.37),
         )
     else:
         cfg = SimulationConfig(
@@ -328,7 +328,14 @@ def _render_scientific_tabs(sim: AircraftPhysicsSimulator, key_prefix: str = "sc
 
     # Tab 8: Time-Series Graphs
     with tabs[7]:
-        df_chart = df.iloc[::max(1, len(df) // 500)] if len(df) > 500 else df
+        df_chart = sim.history_timeseries_dataframe(max_points=500)
+        if df_chart.empty or len(df_chart) <= 1:
+            st.info("Waiting for simulation data. Start the aircraft simulation to generate readings.")
+        else:
+            st.caption(
+                f"Live Time-Series Telemetry: **{len(sim.history)}** recorded samples "
+                f"(0.00 s → {float(df_chart['time_s'].iloc[-1]):.2f} s)."
+            )
         charts = build_all_timeseries_charts(df_chart)
         for idx in range(0, len(charts), 3):
             row_cols = st.columns(3, gap="small")
@@ -720,9 +727,21 @@ def render_aircraft_simulation_page() -> None:
             _render_parameters_panel(sim)
 
         with st.expander("📊 Research Panel: Equations, 20-Param Telemetry, IMU, NV-Mag, INS/EKF & Time-Series Graphs", expanded=False):
-            if st.button("🔄 Sync Latest Readings", key="ac_sync_split_tabs"):
-                st.rerun()
-            _render_scientific_tabs(sim, key_prefix="split_sci")
+            c_sync, c_stat = st.columns([1.2, 3.8])
+            with c_sync:
+                if st.button("🔄 Sync Latest Readings", key="ac_sync_split_tabs", use_container_width=True):
+                    st.rerun()
+            with c_stat:
+                st.caption(
+                    f"Active telemetry: t = {sim.time_s:.2f} s · {len(sim.history)} samples "
+                    f"({'STREAMING LIVE' if bridge.running else 'PAUSED — history retained'})"
+                )
+
+            @st.fragment(run_every=1.5)
+            def _split_sci_fragment() -> None:
+                _render_scientific_tabs(sim, key_prefix="split_sci")
+
+            _split_sci_fragment()
 
     elif view_mode == "EXPAND FLIGHT":
         components.html(
@@ -735,9 +754,21 @@ def render_aircraft_simulation_page() -> None:
             _render_parameters_panel(sim)
 
         with st.expander("📊 Research Panel: Equations, 20-Param Telemetry, IMU, NV-Mag, INS/EKF & Time-Series Graphs", expanded=False):
-            if st.button("🔄 Sync Latest Readings", key="ac_sync_flight_tabs"):
-                st.rerun()
-            _render_scientific_tabs(sim, key_prefix="flight_sci")
+            c_sync_f, c_stat_f = st.columns([1.2, 3.8])
+            with c_sync_f:
+                if st.button("🔄 Sync Latest Readings", key="ac_sync_flight_tabs", use_container_width=True):
+                    st.rerun()
+            with c_stat_f:
+                st.caption(
+                    f"Active telemetry: t = {sim.time_s:.2f} s · {len(sim.history)} samples "
+                    f"({'STREAMING LIVE' if bridge.running else 'PAUSED — history retained'})"
+                )
+
+            @st.fragment(run_every=1.5)
+            def _flight_sci_fragment() -> None:
+                _render_scientific_tabs(sim, key_prefix="flight_sci")
+
+            _flight_sci_fragment()
 
     elif view_mode == "EXPAND NV-CENTER LAB":
         _render_nv_lab_view(sim, bridge_port)

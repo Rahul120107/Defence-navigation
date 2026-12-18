@@ -16,8 +16,8 @@ class AircraftConfig:
     mass_kg: float = 25.0                  # Aircraft mass [kg]
     wing_area_m2: float = 1.2              # Reference wing area S [m^2]
     max_thrust_n: float = 80.0             # Maximum engine thrust [N]
-    cd0: float = 0.045                     # Base/parasitic drag coefficient Cd0 [-]
-    cl0: float = 0.70                      # Base/trim lift coefficient Cl0 [-]
+    cd0: float = 0.022                     # Base/parasitic drag coefficient Cd0 [-]
+    cl0: float = 0.19                      # Cruise-trimmed lift coefficient Cl0 [-] (L ~= W at 45 m/s)
     cl_alpha: float = 4.2                  # Lift curve slope dCl/dalpha [1/rad]
     induced_drag_k: float = 0.045          # Induced drag factor k in Cd = Cd0 + k*(Cl - Cl0)^2
     cy_beta: float = 0.35                  # Side-force derivative dCy/dbeta [1/rad]
@@ -84,7 +84,7 @@ class InitialConditions:
 @dataclass
 class ControlInputs:
     """Live pilot / autopilot control inputs."""
-    throttle: float = 0.25                 # Throttle fraction [0.0 .. 1.0]
+    throttle: float = 0.34                 # Throttle fraction [0.0 .. 1.0] (cruise-trimmed ~24 N)
     aileron_cmd: float = 0.0               # Roll stick/aileron command [-1.0 .. +1.0] (+ right roll)
     elevator_cmd: float = 0.0              # Pitch stick/elevator command [-1.0 .. +1.0] (+ pitch up)
     rudder_cmd: float = 0.0                # Yaw pedal/rudder command [-1.0 .. +1.0] (+ yaw right)
@@ -96,6 +96,7 @@ class ControlInputs:
     rudder_trim: float = 0.0               # Persistent rudder trim [-0.5 .. +0.5]
     control_sensitivity: float = 1.0       # Control sensitivity multiplier [0.2 .. 2.5]
     max_deflection: float = 1.0            # Max normalized deflection limit [0.2 .. 1.0]
+    deadband: float = 0.025                # Stick input deadband to reject micro-jitter [-]
     auto_level: bool = False               # Optional automatic wings-level & pitch-level stability
     level_wings_assist: bool = False       # Active level-wings assistance
     control_mode: str = "direct_stick"     # "direct_stick" or "attitude_hold"
@@ -117,8 +118,10 @@ class NavigationSettings:
 @dataclass
 class SimulationConfig:
     """Complete configuration for the real-time aircraft physics simulation."""
-    dt_s: float = 0.05                     # Integration step size [s] (20 Hz RK4)
+    dt_s: float = 0.05                     # Telemetry/sensor/EKF step size [s] (20 Hz)
+    physics_dt_s: float = 1.0 / 120.0      # Fixed internal 6-DOF RK4 physics substep [s] (120 Hz)
     seed: int = 42                         # Reproducible random seed
+    max_history_records: int = 50000       # Configurable history limit to bound memory
     aircraft: AircraftConfig = field(default_factory=AircraftConfig)
     environment: EnvironmentConfig = field(default_factory=EnvironmentConfig)
     sensors: SensorNoiseConfig = field(default_factory=SensorNoiseConfig)

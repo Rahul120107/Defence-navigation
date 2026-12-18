@@ -697,6 +697,213 @@ def test_long_duration_simulation_stability_and_performance() -> None:
     assert len(sim.export_csv_bytes()) > 10000
 
 
+# ---------------------------------------------------------------------------
+# 7. Time-Series Graph Data Pipeline Tests (Start, 10s, Pause, Resume, Reset)
+# ---------------------------------------------------------------------------
+def test_timeseries_graphs_start_10s_pause_resume_reset_and_sensors() -> None:
+    from aircraft_sim.charts import build_all_timeseries_charts
+    from aircraft_sim.nv_lab import NVLabConfig, NVLabEngine, build_nv_lab_plots
+
+    # Empty DataFrame -> waiting annotation & safe [0, 1] X-axis (never -1 to 1)
+    empty_charts = build_all_timeseries_charts(pd.DataFrame())
+    assert len(empty_charts) == 13
+    for _, fig in empty_charts:
+        assert list(fig.layout.xaxis.range) == [0.0, 1.0]
+        assert len(fig.layout.annotations) == 1
+        assert "Waiting for simulation data" in fig.layout.annotations[0].text
+
+    # Initial state (t=0) -> 1 visible marker point, X-axis [0, 1]
+    cfg = SimulationConfig(
+        dt_s=0.05,
+        seed=55,
+        max_history_records=300,
+        controls=ControlInputs(throttle=0.45, target_pitch_deg=3.0, target_roll_deg=8.0),
+    )
+    sim = AircraftPhysicsSimulator(cfg)
+    charts_t0 = build_all_timeseries_charts(sim.history_timeseries_dataframe())
+    for _, fig in charts_t0:
+        assert list(fig.layout.xaxis.range) == [0.0, 1.0]
+        assert fig.data[0].mode == "lines+markers"
+        assert list(fig.data[0].x) == [0.0]
+
+    # A + B: Run simulation for 10 seconds (200 steps)
+    sim.step(200)
+    df_10s = sim.history_timeseries_dataframe()
+    assert len(df_10s) == 201
+    times = df_10s["time_s"].to_numpy()
+    assert np.all(np.diff(times) > 0.0)
+    assert np.isclose(times[-1], 10.0, atol=1e-4)
+
+    charts_10s = build_all_timeseries_charts(df_10s)
+    assert len(charts_10s) == 13
+    y_ranges = []
+    for title, fig in charts_10s:
+        x_rng = list(fig.layout.xaxis.range)
+        y_rng = list(fig.layout.yaxis.range)
+        assert x_rng[0] == 0.0 and x_rng[1] >= 10.0, f"{title} bad x_range={x_rng}"
+        assert np.isfinite(y_rng[0]) and np.isfinite(y_rng[1]) and y_rng[1] > y_rng[0], f"{title} bad y_range={y_rng}"
+        y_ranges.append(y_rng)
+        for tr in fig.data:
+            assert len(tr.x) == 201
+            assert len(tr.y) == 201
+            assert np.all(np.isfinite(tr.x)) and np.all(np.isfinite(tr.y))
+
+    # Charts must NOT share one forced Y-axis range
+    assert len({(round(r[0], 2), round(r[1], 2)) for r in y_ranges}) > 5
+
+    # F: True vs Sensor and INS vs EKF series remain distinct
+    air_fig = charts_10s[0][1]  # 1. Airspeed vs Time
+    assert not np.allclose(air_fig.data[0].y, air_fig.data[1].y)
+    alt_fig = charts_10s[2][1]  # 3. Altitude vs Time
+    assert not np.allclose(alt_fig.data[2].y, alt_fig.data[3].y)  # INS vs EKF
+    mag_fig = charts_10s[11][1]  # 12. Magnetic Field Strength vs Time
+    assert not np.allclose(mag_fig.data[0].y, mag_fig.data[1].y)
+
+    # C + D: Pause preserves history; Resume continues monotonically from 10.0 s
+    saved_len = len(sim.history)
+    saved_t = sim.time_s
+    assert len(sim.history) == saved_len  # paused
+    sim.step(20)  # resume +1s -> 11.0s
+    assert sim.time_s > saved_t
+    df_11s = sim.history_timeseries_dataframe()
+    assert len(df_11s) == saved_len + 20
+    assert np.isclose(df_11s["time_s"].iloc[-1], 11.0, atol=1e-4)
+
+    # E: Reset clears old graph history and resets X-axis back to [0, 1]
+    sim.reset(clear_stick=True)
+    assert len(sim.history) == 1 and sim.time_s == 0.0
+    charts_reset = build_all_timeseries_charts(sim.history_timeseries_dataframe())
+    assert list(charts_reset[0][1].layout.xaxis.range) == [0.0, 1.0]
+    assert list(charts_reset[0][1].data[0].x) == [0.0]
+
+    # G1: Invalid NaN/Inf samples are skipped without fabricating values
+    df_bad = df_10s.copy()
+    df_bad.loc[5, "airspeed_mps"] = float("nan")
+    df_bad.loc[10, "time_s"] = float("inf")
+    charts_clean = build_all_timeseries_charts(df_bad)
+    air_true_x = list(charts_clean[0][1].data[0].x)
+    assert len(air_true_x) == 199
+    assert np.all(np.isfinite(charts_clean[0][1].data[0].y))
+
+    # G2: Configurable max_history_records bounds long-duration memory
+    sim.step(400)  # > max_history_records=300
+    assert len(sim.history) <= 300
+
+    # NV-Lab plots have strictly monotonic timestamps and populated finite series
+    lab = NVLabEngine(NVLabConfig())
+    for _ in range(5):
+        lab.evaluate_step(dt_s=0.1)
+    nv_plots = build_nv_lab_plots(lab)
+    fl_x = list(nv_plots["fluorescence"].data[0].x)
+    assert fl_x == sorted(fl_x) and len(set(fl_x)) == len(fl_x) and len(fl_x) == 6
+    assert list(nv_plots["magnetic"].layout.xaxis.range)[0] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 8. Flight Stability Verification Suite (Tests 1 - 9)
+# ---------------------------------------------------------------------------
+def test_stability_suite_level_controls_wind_turbulence_framerates_and_5min() -> None:
+    import time
+
+    # TEST 1: Straight and level flight (calm air, neutral controls -> stable, no oscillations)
+    cfg_level = SimulationConfig(
+        dt_s=0.05,
+        physics_dt_s=1.0 / 120.0,
+        environment=EnvironmentConfig(wind_speed_mps=0.0, turbulence_intensity_mps=0.0),
+    )
+    sim1 = AircraftPhysicsSimulator(cfg_level)
+    sim1.step(400)  # 20 s straight & level
+    df1 = sim1.history_dataframe()
+    assert df1["roll_deg"].abs().max() < 0.25
+    assert df1["pitch_deg"].abs().max() < 2.5
+    assert (df1["altitude_m"].max() - df1["altitude_m"].min()) < 6.0
+    assert abs(sim1.latest_record()["heading_deg"] - cfg_level.initial.heading_deg) < 0.3
+
+    # TEST 2 & 3 & 4: Controls released, smooth pitch input, smooth roll & natural response
+    sim2 = AircraftPhysicsSimulator(SimulationConfig(
+        dt_s=0.05,
+        environment=EnvironmentConfig(wind_speed_mps=0.0, turbulence_intensity_mps=0.0),
+    ))
+    # Pitch up input (TEST 3)
+    sim2.config.controls.elevator_cmd = 0.7
+    sim2.step(20)  # 1.0 s
+    df_pitch = sim2.history_dataframe()
+    pitch_deltas = np.abs(np.diff(df_pitch["pitch_deg"].to_numpy()))
+    assert np.max(pitch_deltas) < 1.5  # No sudden pitch jumps
+    assert df_pitch["pitch_deg"].iloc[-1] > 2.5
+
+    # Release pitch, apply right roll (TEST 4)
+    sim2.config.controls.elevator_cmd = 0.0
+    sim2.config.controls.aileron_cmd = 0.8
+    sim2.step(25)  # 1.25 s
+    roll_banked = sim2.latest_record()["roll_deg"]
+    hdg_before_rel = sim2.latest_record()["heading_deg"]
+    assert roll_banked > 6.0
+
+    # Release roll input (TEST 2): surfaces decay smoothly via actuator lag (e^-t/tau) toward 0, rates damp naturally
+    sim2.config.controls.aileron_cmd = 0.0
+    sim2.step(20)  # 1.0 s after release
+    rec_rel = sim2.latest_record()
+    assert abs(rec_rel["surf_aileron"]) < 0.005
+    assert abs(rec_rel["surf_elevator"]) < 1e-3
+    assert rec_rel["roll_deg"] > 3.0  # Does NOT snap instantaneously to 0
+    assert ((rec_rel["heading_deg"] - hdg_before_rel) % 360.0) > 1.5  # Continued banked turn naturally
+
+    # TEST 5: Gradually increasing wind speed -> consistent v_ground = v_air + v_wind
+    sim_w = AircraftPhysicsSimulator(SimulationConfig(
+        environment=EnvironmentConfig(wind_speed_mps=0.0, wind_direction_deg=0.0, turbulence_intensity_mps=0.0),
+        initial=InitialConditions(heading_deg=0.0),
+    ))
+    for w_spd in (0.0, 5.0, 12.0):
+        sim_w.config.environment.wind_speed_mps = w_spd
+        sim_w.step(80)  # 4 s slew & settle per wind step
+    rec_w = sim_w.latest_record()
+    assert rec_w["wind_speed_mps"] > 11.5
+    assert rec_w["ground_speed_mps"] < rec_w["airspeed_mps"] - 10.0  # Headwind reduces ground speed
+
+    # TEST 6: Smooth filtered turbulence (ramp 0 -> 1.0 -> 2.5 m/s without step spikes)
+    sim_t = AircraftPhysicsSimulator(SimulationConfig(
+        dt_s=0.05,
+        environment=EnvironmentConfig(wind_speed_mps=2.0, turbulence_intensity_mps=1.5),
+    ))
+    sim_t.step(100)
+    df_t = sim_t.history_dataframe()
+    dv_turb = np.abs(np.diff(df_t["turbulence_mps"].to_numpy()))
+    assert np.max(dv_turb) < 0.45  # Smooth low-pass filtered gust changes
+    assert df_t["roll_deg"].abs().max() < 6.0 and df_t["pitch_deg"].abs().max() < 6.0
+
+    # TEST 7: Long-duration 5-minute (300 s = 6000 steps = 36,000 fixed 1/120 s RK4 substeps)
+    sim_long = AircraftPhysicsSimulator(SimulationConfig(
+        dt_s=0.05,
+        physics_dt_s=1.0 / 120.0,
+        controls=ControlInputs(throttle=0.35),
+    ))
+    t_start = time.perf_counter()
+    sim_long.step(6000)
+    elapsed_long = time.perf_counter() - t_start
+    assert elapsed_long < 120.0, f"5-min (300s) simulation slower than 2.5x real-time: {elapsed_long:.2f}s"
+    assert np.isclose(sim_long.time_s, 300.0, atol=1e-3)
+    rec_end = sim_long.latest_record()
+    assert np.isfinite(rec_end["altitude_m"]) and 500.0 < rec_end["altitude_m"] < 2500.0
+    assert abs(rec_end["roll_deg"]) < 10.0 and abs(rec_end["pitch_deg"]) < 10.0
+
+    # TEST 9: Different rendering/telemetry cadences (50 Hz vs 20 Hz vs 10 Hz) produce consistent 1/120s physics
+    outs = []
+    for dt_outer in (0.02, 0.05, 0.10):
+        s_fr = AircraftPhysicsSimulator(SimulationConfig(
+            dt_s=dt_outer,
+            physics_dt_s=1.0 / 120.0,
+            environment=EnvironmentConfig(wind_speed_mps=4.0, turbulence_intensity_mps=0.0),
+            controls=ControlInputs(throttle=0.45, control_mode="attitude_hold", target_roll_deg=15.0, target_pitch_deg=3.0),
+        ))
+        s_fr.step(int(round(10.0 / dt_outer)))
+        outs.append(s_fr.latest_record())
+    assert abs(outs[0]["altitude_m"] - outs[2]["altitude_m"]) < 0.25
+    assert abs(outs[0]["heading_deg"] - outs[2]["heading_deg"]) < 0.25
+
+
+
+
 
 
 

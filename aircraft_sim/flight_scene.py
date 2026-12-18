@@ -20,6 +20,9 @@ from __future__ import annotations
 
 def build_flight_simulator_html(bridge_port: int) -> str:
     """Build static HTML/CSS/JS string parameterized only by bridge_port."""
+    from aircraft_sim.bridge import get_bridge_client_urls
+
+    three_js_src, bridge_endpoints_js = get_bridge_client_urls(bridge_port)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -198,12 +201,34 @@ def build_flight_simulator_html(bridge_port: int) -> str:
     padding: 6px 14px; font-size: 12px; font-weight: 600;
     box-shadow: 0 6px 18px rgba(0,0,0,0.45); z-index: 50; max-width: 520px; text-align: center;
   }}
+  #hud-diag {{
+    position: absolute; top: 104px; left: 12px;
+    padding: 8px 11px; font-size: 10.5px; line-height: 1.42;
+    min-width: 245px; font-variant-numeric: tabular-nums; z-index: 40;
+  }}
+  #hud-diag-hdr {{
+    font-weight: 800; color: #38bdf8; margin-bottom: 4px; letter-spacing: 0.4px;
+    border-bottom: 1px solid rgba(56, 189, 248, 0.25); padding-bottom: 2px;
+  }}
+  .diag-row {{ display: flex; justify-content: space-between; gap: 10px; color: #cbd5e1; }}
+  .diag-val {{ color: #f8fafc; font-weight: 700; }}
 </style>
 </head>
 <body>
 <div id="sim-root" tabindex="0">
   <canvas id="gl-canvas"></canvas>
   <div id="sim-banner" style="display:none;"></div>
+  <div id="hud-diag" class="hud-panel" style="display:none;">
+    <div id="hud-diag-hdr">FLIGHT STABILITY DIAGNOSTICS</div>
+    <div class="diag-row"><span>Physics dt / Render</span><span id="dg-dt" class="diag-val">8.33 ms / 60 FPS</span></div>
+    <div class="diag-row"><span>Airspeed (Va)</span><span id="dg-va" class="diag-val">45.0 m/s</span></div>
+    <div class="diag-row"><span>AoA α / Sideslip β</span><span id="dg-ab" class="diag-val">+0.0° / +0.0°</span></div>
+    <div class="diag-row"><span>Rates p / q / r</span><span id="dg-pqr" class="diag-val">0.0, 0.0, 0.0 °/s</span></div>
+    <div class="diag-row"><span>Ang Accel ṗ/q̇/ṙ</span><span id="dg-acc" class="diag-val">0.0, 0.0, 0.0 °/s²</span></div>
+    <div class="diag-row"><span>L / D / T [N]</span><span id="dg-ldt" class="diag-val">245 / 24 / 25</span></div>
+    <div class="diag-row"><span>Turbulence</span><span id="dg-turb" class="diag-val">0.00 m/s</span></div>
+    <div class="diag-row"><span>Surfaces A / E / R</span><span id="dg-surf" class="diag-val">0% / 0% / 0%</span></div>
+  </div>
 
   <div class="hud-layer">
     <!-- Top Bar -->
@@ -352,6 +377,7 @@ def build_flight_simulator_html(bridge_port: int) -> str:
         <button id="cam-free" class="sim-btn">🛰️ Free</button>
         <button id="btn-sat" class="sim-btn active">Sat: ON</button>
         <button id="btn-trails" class="sim-btn active">Trails: ON</button>
+        <button id="btn-diag" class="sim-btn" title="Toggle Flight Stability Diagnostics">Diag: OFF</button>
         <select id="sel-gfx" class="sim-select" title="Graphics Quality">
           <option value="low">GFX: Low</option>
           <option value="med">GFX: Med</option>
@@ -363,7 +389,7 @@ def build_flight_simulator_html(bridge_port: int) -> str:
   </div>
 </div>
 
-<script src="http://127.0.0.1:{bridge_port}/three.min.js"></script>
+<script src="{three_js_src}"></script>
 <script>
 (() => {{
   const bannerEl = document.getElementById('sim-banner');
@@ -377,8 +403,7 @@ def build_flight_simulator_html(bridge_port: int) -> str:
     showBanner('Failed to load Three.js 3D engine from simulation bridge. Check local bridge server and reload.');
     return;
   }}
-  const BRIDGE_HTTP = `http://${{window.location.hostname || '127.0.0.1'}}:{bridge_port}`;
-  const BRIDGE_WS = `ws://${{window.location.hostname || '127.0.0.1'}}:{bridge_port}/ws`;
+{bridge_endpoints_js}
   const DEG = Math.PI / 180;
   const WGS84_A = 6378137.0;
   const WGS84_E2 = 6.69437999014e-3;
@@ -1165,6 +1190,42 @@ def build_flight_simulator_html(bridge_port: int) -> str:
   let ws = null;
   let prevTimeS = -1;
   let snapVisualOnNextFrame = true;
+  let showDiag = false;
+  let fpsAvg = 60.0;
+  let prevPhysSnap = null;
+  let currPhysSnap = null;
+  let currSnapWallMs = performance.now();
+  let snapIntervalMs = 25.0;
+
+  function stateToPos(s) {{
+    return new THREE.Vector3(s.pos_east_m || 0, Math.max(5.0, s.altitude_m || 1500), -(s.pos_north_m || 0));
+  }}
+  function stateToQuat(s) {{
+    const pitchRad = (s.pitch_deg || 0) * DEG;
+    const hdgRad = (s.heading_deg || 0) * DEG;
+    const rollRad = (s.roll_deg || 0) * DEG;
+    return new THREE.Quaternion().setFromEuler(new THREE.Euler(pitchRad, -hdgRad, -rollRad, 'YXZ'));
+  }}
+  function ingestStateSnapshot(s) {{
+    const nowMs = performance.now();
+    const tNow = s.time_s ?? 0;
+    const isReset = (prevTimeS < 0 || tNow < prevTimeS || (tNow === 0 && prevTimeS > 0));
+    if (isReset || !currPhysSnap) {{
+      prevPhysSnap = s;
+      currPhysSnap = s;
+      snapVisualOnNextFrame = true;
+    }} else if (tNow > (currPhysSnap.time_s ?? -1)) {{
+      prevPhysSnap = currPhysSnap;
+      currPhysSnap = s;
+      snapIntervalMs = Math.max(12.0, Math.min(nowMs - currSnapWallMs, 100.0));
+      currSnapWallMs = nowMs;
+    }} else {{
+      currPhysSnap = s;
+    }}
+    latestState = s;
+    lastPacketTime = nowMs;
+    updateHUD(s);
+  }}
   function sendBridge(obj) {{
     if (ws && ws.readyState === WebSocket.OPEN) {{
       ws.send(JSON.stringify(obj));
@@ -1182,10 +1243,7 @@ def build_flight_simulator_html(bridge_port: int) -> str:
     }};
     ws.onmessage = (evt) => {{
       try {{
-        const s = JSON.parse(evt.data);
-        latestState = s;
-        lastPacketTime = performance.now();
-        updateHUD(s);
+        ingestStateSnapshot(JSON.parse(evt.data));
       }} catch (_e) {{}}
     }};
     ws.onerror = () => {{
@@ -1201,7 +1259,7 @@ def build_flight_simulator_html(bridge_port: int) -> str:
   setInterval(() => {{
     if (!ws || ws.readyState !== WebSocket.OPEN) {{
       fetch(`${{BRIDGE_HTTP}}/state`).then(r => r.json()).then(s => {{
-        latestState = s; lastPacketTime = performance.now(); updateHUD(s);
+        ingestStateSnapshot(s);
       }}).catch(() => {{}});
     }}
   }}, 400);
@@ -1421,6 +1479,13 @@ def build_flight_simulator_html(bridge_port: int) -> str:
     updateTrailGeometry(trailEkfLine, latestState.trail_ekf);
     updateTrailGeometry(trailInsLine, latestState.trail_ins);
   }});
+  document.getElementById('btn-diag').addEventListener('click', (e) => {{
+    showDiag = !showDiag;
+    e.target.textContent = showDiag ? 'Diag: ON' : 'Diag: OFF';
+    e.target.classList.toggle('active', showDiag);
+    const dg = document.getElementById('hud-diag');
+    if (dg) dg.style.display = showDiag ? 'block' : 'none';
+  }});
 
   // Free Camera Drag & Zoom
   canvas.addEventListener('mousedown', (e) => {{ isDragging = true; prevMouseX = e.clientX; prevMouseY = e.clientY; }});
@@ -1530,46 +1595,63 @@ def build_flight_simulator_html(bridge_port: int) -> str:
     updateTrailGeometry(trailEkfLine, s.trail_ekf);
     updateTrailGeometry(trailInsLine, s.trail_ins);
     drawSouthIndiaMiniMap(s);
+
+    if (showDiag) {{
+      const pdtMs = ((s.physics_dt_s ?? (1.0 / 120.0)) * 1000.0).toFixed(2);
+      document.getElementById('dg-dt').textContent = `${{pdtMs}} ms / ${{Math.round(fpsAvg)}} FPS`;
+      document.getElementById('dg-va').textContent = `${{(s.airspeed_mps ?? 0).toFixed(2)}} m/s`;
+      document.getElementById('dg-ab').textContent = `${{(s.alpha_deg ?? 0).toFixed(1)}}° / ${{(s.beta_deg ?? 0).toFixed(1)}}°`;
+      document.getElementById('dg-pqr').textContent = `${{(s.p_deg_s ?? 0).toFixed(1)}}, ${{(s.q_deg_s ?? 0).toFixed(1)}}, ${{(s.r_deg_s ?? 0).toFixed(1)}} °/s`;
+      document.getElementById('dg-acc').textContent = `${{(s.ang_accel_p_deg_s2 ?? 0).toFixed(1)}}, ${{(s.ang_accel_q_deg_s2 ?? 0).toFixed(1)}}, ${{(s.ang_accel_r_deg_s2 ?? 0).toFixed(1)}} °/s²`;
+      document.getElementById('dg-ldt').textContent = `${{Math.round(s.lift_n ?? 0)}} / ${{Math.round(s.drag_n ?? 0)}} / ${{Math.round(s.thrust_n ?? 0)}}`;
+      document.getElementById('dg-turb').textContent = `${{(s.turbulence_mps ?? 0).toFixed(3)}} m/s`;
+      document.getElementById('dg-surf').textContent = `${{Math.round((s.surf_aileron ?? 0)*100)}}% / ${{Math.round((s.surf_elevator ?? 0)*100)}}% / ${{Math.round((s.surf_rudder ?? 0)*100)}}%`;
+    }}
   }}
 
   // -----------------------------------------------------------------------
-  // 60 FPS Render Loop
+  // 60 FPS Render Loop (Independent of 120 Hz Fixed Physics Substep)
   // -----------------------------------------------------------------------
   let prevFrameTs = performance.now();
   function animate() {{
     requestAnimationFrame(animate);
     const now = performance.now();
-    const frameDt = Math.min((now - prevFrameTs) / 1000.0, 0.05);
+    const rawDt = Math.max((now - prevFrameTs) / 1000.0, 1e-4);
+    const frameDt = Math.min(rawDt, 0.05);
     prevFrameTs = now;
+    fpsAvg = fpsAvg * 0.92 + (1.0 / rawDt) * 0.08;
 
-    const s = latestState;
-    const dtVis = Math.min((now - lastPacketTime) / 1000.0, 0.08);
-    const mult = s.running ? (s.sim_speed || 1.0) : 0.0;
+    const s = currPhysSnap || latestState;
+    const prevS = prevPhysSnap || s;
+    const posPrev = stateToPos(prevS);
+    const posCurr = stateToPos(s);
+    const qPrev = stateToQuat(prevS);
+    const qCurr = stateToQuat(s);
 
-    const tx = (s.pos_east_m || 0) + (s.vel_east_mps || 0) * dtVis * mult;
-    const ty = Math.max(5.0, (s.altitude_m || 1500) - (s.vel_down_mps || 0) * dtVis * mult);
-    const tz = -(s.pos_north_m || 0) - (s.vel_north_mps || 0) * dtVis * mult;
+    const interpAlpha = s.running ? Math.min(Math.max((now - currSnapWallMs) / Math.max(snapIntervalMs, 12.0), 0.0), 1.0) : 1.0;
+    const interpPos = posPrev.clone().lerp(posCurr, interpAlpha);
+    const interpQuat = qPrev.clone().slerp(qCurr, interpAlpha);
+
     const pitchRad = (s.pitch_deg || 0) * DEG;
     const hdgRad = (s.heading_deg || 0) * DEG;
-    const rollRad = (s.roll_deg || 0) * DEG;
-    const targetQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitchRad, -hdgRad, -rollRad, 'YXZ'));
 
     if (snapVisualOnNextFrame) {{
-      visualPos.set(tx, ty, tz);
-      aircraftLOD.quaternion.copy(targetQuat);
-      const horizQuatSnap = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitchRad * 0.35, -hdgRad, 0, 'YXZ'));
+      visualPos.copy(posCurr);
+      aircraftLOD.quaternion.copy(qCurr);
+      const horizQuatSnap = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitchRad * 0.30, -hdgRad, 0, 'YXZ'));
       camPosSmooth.copy(visualPos).add(new THREE.Vector3(0, 4.4, 16.5).applyQuaternion(horizQuatSnap));
       camLookSmooth.copy(visualPos).add(new THREE.Vector3(0, 0.7, -18.0).applyQuaternion(horizQuatSnap));
       snapVisualOnNextFrame = false;
     }} else {{
-      visualPos.lerp(new THREE.Vector3(tx, ty, tz), 0.35);
-      aircraftLOD.quaternion.slerp(targetQuat, 0.35);
+      const visSmooth = 1.0 - Math.exp(-26.0 * frameDt);
+      visualPos.lerp(interpPos, visSmooth);
+      aircraftLOD.quaternion.slerp(interpQuat, visSmooth);
     }}
     aircraftLOD.position.copy(visualPos);
     aircraftLOD.update(camera);
 
     // Animated flight controls from rate-limited Python actuator states & engine effects
-    const thr = s.throttle ?? 0.25;
+    const thr = s.throttle ?? 0.34;
     turbineGroup.rotation.z += (0.2 + thr * 1.4);
     exhaust.scale.set(0.65 + thr * 0.7, 0.65 + thr * 0.7, 0.3 + thr * 1.6);
     exhaustMat.opacity = 0.12 + thr * 0.85;
@@ -1587,7 +1669,9 @@ def build_flight_simulator_html(bridge_port: int) -> str:
     updateCloudsAndShadows(visualPos.x, visualPos.z, oLat, oLon, s.wind_speed_mps || 0, s.wind_direction_deg || 0, frameDt * (s.running ? Math.min(s.sim_speed || 1, 10) : 0.1));
     skyDome.position.copy(visualPos);
 
-    // 4 Smooth Camera Modes (no attitude jumps on mode switch)
+    // Frame-rate-independent smooth camera damping (no attitude jumps or shake)
+    const camPosAlpha = 1.0 - Math.exp(-8.5 * frameDt);
+    const camLookAlpha = 1.0 - Math.exp(-12.0 * frameDt);
     if (cameraMode === 'cockpit') {{
       aircraftLOD.visible = true;
       aircraftLOD.updateMatrixWorld(true);
@@ -1600,11 +1684,11 @@ def build_flight_simulator_html(bridge_port: int) -> str:
     }} else if (cameraMode === 'chase') {{
       aircraftLOD.visible = true;
       camera.up.set(0, 1, 0);
-      const horizQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitchRad * 0.35, -hdgRad, 0, 'YXZ'));
+      const horizQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitchRad * 0.30, -hdgRad, 0, 'YXZ'));
       const desiredCam = visualPos.clone().add(new THREE.Vector3(0, 4.4, 16.5).applyQuaternion(horizQuat));
       const desiredLook = visualPos.clone().add(new THREE.Vector3(0, 0.7, -18.0).applyQuaternion(horizQuat));
-      camPosSmooth.lerp(desiredCam, 0.14);
-      camLookSmooth.lerp(desiredLook, 0.18);
+      camPosSmooth.lerp(desiredCam, camPosAlpha);
+      camLookSmooth.lerp(desiredLook, camLookAlpha);
       camera.position.copy(camPosSmooth);
       camera.lookAt(camLookSmooth);
     }} else if (cameraMode === 'external') {{
@@ -1612,8 +1696,8 @@ def build_flight_simulator_html(bridge_port: int) -> str:
       camera.up.set(0, 1, 0);
       const extQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, -hdgRad, 0, 'YXZ'));
       const desiredCam = visualPos.clone().add(new THREE.Vector3(14.0, 4.2, -10.5).applyQuaternion(extQuat));
-      camPosSmooth.lerp(desiredCam, 0.12);
-      camLookSmooth.lerp(visualPos, 0.18);
+      camPosSmooth.lerp(desiredCam, camPosAlpha);
+      camLookSmooth.lerp(visualPos, camLookAlpha);
       camera.position.copy(camPosSmooth);
       camera.lookAt(camLookSmooth);
     }} else {{
@@ -1623,8 +1707,8 @@ def build_flight_simulator_html(bridge_port: int) -> str:
       const oy = freeDist * Math.sin(freePitch);
       const oz = freeDist * Math.cos(freePitch) * Math.cos(freeYaw);
       const desiredCam = new THREE.Vector3(visualPos.x + ox, Math.max(2.0, visualPos.y + oy), visualPos.z + oz);
-      camPosSmooth.lerp(desiredCam, 0.25);
-      camLookSmooth.lerp(visualPos, 0.25);
+      camPosSmooth.lerp(desiredCam, 1.0 - Math.exp(-14.0 * frameDt));
+      camLookSmooth.lerp(visualPos, 1.0 - Math.exp(-14.0 * frameDt));
       camera.position.copy(camPosSmooth);
       camera.lookAt(camLookSmooth);
     }}
